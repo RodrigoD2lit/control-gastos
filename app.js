@@ -440,20 +440,23 @@ const medioNombre = (uid, id) => cfgDe(uid).medios.find((m) => m.id === id)?.nom
 const pendiente = (d) => Math.max(0, num(d.monto) - num(d.pagado));
 const fmtCant = new Intl.NumberFormat('es-AR', { maximumFractionDigits: 2 });
 
-function saldosDe(uid) {
+// antesDe = solo movimientos de meses anteriores a ese (para saber qué venía de antes)
+function saldosDe(uid, antesDe = null) {
+  const va = (x) => !antesDe || mesDe(x) < antesDe;
   const out = {};
   cfgDe(uid).medios.forEach((m) => (out[m.id] = { ARS: num(m.ini_ars), USD: num(m.ini_usd) }));
   const add = (medio, cur, n) => { if (!medio) return; if (!out[medio]) out[medio] = { ARS: 0, USD: 0 }; out[medio][cur] += n; };
-  S.personales.filter((m) => m.usuario_id === uid).forEach((m) => {
+  S.personales.filter((m) => m.usuario_id === uid && va(m)).forEach((m) => {
     if (m.tipo === 'ingreso') add(m.medio, m.moneda, num(m.monto));
     else if (m.tipo === 'gasto') add(m.medio, m.moneda, -num(m.monto));
     else if (m.tipo === 'transferencia') { add(m.medio, m.moneda, -num(m.monto)); add(m.medio_dest, m.moneda_dest || m.moneda, m.monto_dest != null ? num(m.monto_dest) : num(m.monto)); }
   });
   // Compartidos que pagó y pagos entre nosotros. Los registros sin cuenta no mueven saldos.
-  S.gastos.filter((g) => g.pagado_por === uid).forEach((g) => add(g.medio, 'ARS', -num(g.monto)));
-  S.pagos.forEach((p) => { if (p.de_usuario === uid) add(p.medio_de, 'ARS', -num(p.monto)); if (p.a_usuario === uid) add(p.medio_a, 'ARS', num(p.monto)); });
+  S.gastos.filter((g) => g.pagado_por === uid && va(g)).forEach((g) => add(g.medio, 'ARS', -num(g.monto)));
+  S.pagos.filter(va).forEach((p) => { if (p.de_usuario === uid) add(p.medio_de, 'ARS', -num(p.monto)); if (p.a_usuario === uid) add(p.medio_a, 'ARS', num(p.monto)); });
   return out;
 }
+const totalSaldos = (sal) => sum(Object.values(sal), (x) => x.ARS + toARS(x.USD, 'USD'));
 
 async function actualizarDolar() {
   try {
@@ -510,6 +513,12 @@ function personalResumen(uid, esMio) {
   const conParte = u.compartidos.map((x) => partes(x.g));
   const parte = conParte.includes(null) ? null : sum(conParte, (x) => x[uid] || 0);
   const prop = proporcion(S.mes);
+  // Cuenta completa: lo que venía de antes + lo que queda de este mes = lo que hay en las cuentas
+  const venia = totalSaldos(saldosDe(uid, S.mes)), cierre = totalSaldos(saldosDe(uid, addMonths(S.mes, 1)));
+  const sinCuenta = sum(movs.filter((m) => !m.medio), (m) => (m.tipo === 'ingreso' ? movARS(m) : m.tipo === 'gasto' ? -movARS(m) : 0))
+    - sum(compPagados.filter((x) => !x.g.medio), (x) => x.monto)
+    + sum(pagosDelMes(S.mes), (p) => (p.a_usuario === uid && !p.medio_a ? num(p.monto) : p.de_usuario === uid && !p.medio_de ? -num(p.monto) : 0));
+  const cambioDolar = cierre - venia - queda + sinCuenta;
   const tipo = S.pChart;
   let rows;
   if (tipo === 'gasto') rows = filasCategoria(S.pGasto === 'personales' ? u.personales : S.pGasto === 'compartidos' ? compPagados : [...u.personales, ...compPagados], uid);
@@ -518,7 +527,7 @@ function personalResumen(uid, esMio) {
     movs.filter((m) => m.tipo === 'ingreso').forEach((m) => { const k = m.categoria || 'Sin categoría'; by[k] = (by[k] || 0) + movARS(m); });
     rows = Object.entries(by).map(([n, v]) => ({ nombre: n, v, color: colorDe(n, cfg.cat_ingreso) })).sort((x, y) => y.v - x.v);
   }
-  const fila = (t, v, est = '') => `<div class="row" style="padding:6px 0"><span>${t}</span><strong class="num" style="${est}">${v}</strong></div>`;
+  const fila = (t, v, est = '') => `<div class="row" style="padding:6px 0"><span>${t}</span><strong class="num" style="white-space:nowrap;${est}">${v}</strong></div>`;
   const conSigno = (n, mas = '') => `${n < 0 ? '− ' : n > 0 ? mas : ''}${money(Math.abs(n))}`;
   const sal = saldosDe(uid);
   let liqARS = 0, liqUSD = 0; Object.values(sal).forEach((s) => { liqARS += s.ARS; liqUSD += s.USD; });
@@ -530,27 +539,35 @@ function personalResumen(uid, esMio) {
   const patri = liqARS + toARS(liqUSD, 'USD') + invTot + meDeben - debo;
   const vacio = !cfg.guardada && !S.personales.some((m) => m.usuario_id === uid);
   return `
-    ${vacio && esMio ? `<div class="card" style="background:var(--brand-soft)"><strong>Empezá cargando tus saldos</strong><div class="small muted" style="margin:4px 0 10px">Poné cuánto tenés hoy en efectivo, Mercado Pago y banco. Desde ahí cada movimiento suma o resta solo.</div><button class="btn" data-act="config-personal">Cargar saldos</button></div>` : ''}
-    <div class="card">
+    ${vacio && esMio ? `<div class="card" style="background:var(--brand-soft)"><strong>Empezá poniendo cuánta plata tenés</strong><div class="small muted" style="margin-top:4px">Más abajo, en “Dónde está la plata hoy”, tocá Ajustar en cada cuenta y escribí cuánto tenés. Desde ahí, cada movimiento suma o resta solo.</div></div>` : ''}
+    <div class="card"><h2>${esc(monthName(S.mes))}</h2>
       ${viejo && !ing ? '' : fila('Ingresos', money(ing), 'color:var(--ok)')}
       ${fila('Gastos personales', money(gPers))}
       ${fila('Compartidos que pagué', money(gComp))}
       <div class="row" style="padding:10px 0;border-top:1px solid var(--line);margin-top:4px"><strong>Total gastado</strong><strong class="num" style="font-size:20px;color:var(--bad)">${money(gPers + gComp)}</strong></div>
       ${fila('Pagos entre nosotros', conSigno(entre, '+ '))}
-      ${viejo ? `<p class="small muted" style="margin:6px 0 0">Los ingresos de ${esc(monthName(S.mes).toLowerCase())} se cargaron con la versión anterior, sin cuenta. Por eso “Lo que me queda” se calcula desde enero 2027.</p>`
-        : `<div class="row queda"><strong>Lo que me queda</strong><strong class="num" style="font-size:22px;${queda < 0 ? 'color:var(--bad)' : ''}">${conSigno(queda)}</strong></div>`}
+      ${viejo ? `<p class="small muted" style="margin:6px 0 0">Los ingresos de ${esc(monthName(S.mes).toLowerCase())} se cargaron con la versión anterior, sin cuenta. Por eso “Me queda del mes” se calcula desde enero 2027.</p>`
+        : `<div class="row queda"><strong>Me queda del mes</strong><strong class="num" style="font-size:22px;${queda < 0 ? 'color:var(--bad)' : ''}">${conSigno(queda)}</strong></div>`}
       ${u.compartidos.length ? `<p class="small muted num" style="margin:10px 0 0">Mi parte real de los compartidos${prop ? ` (${pct(prop[uid])})` : ''}: ${parte === null ? 'falta la proporción' : money(parte)}</p>` : ''}
+    </div>
+    ${viejo ? '' : `<div class="card"><h2>Toda mi plata</h2>
+      ${fila('Venía de antes', conSigno(venia))}
+      ${fila(`${queda < 0 ? 'Me faltó' : 'Me quedó'} en ${esc(monthName(S.mes).toLowerCase())}`, conSigno(queda, '+ '))}
+      ${Math.abs(sinCuenta) >= 1 ? fila('Cargado sin indicar cuenta', conSigno(-sinCuenta, '+ ')) : ''}
+      ${Math.abs(cambioDolar) >= 1 ? fila('Cambio del dólar', conSigno(cambioDolar, '+ ')) : ''}
+      <div class="row queda"><strong>Tengo en total</strong><strong class="num" style="font-size:22px;${cierre < 0 ? 'color:var(--bad)' : ''}">${conSigno(cierre)}</strong></div>
+      <p class="small muted" style="margin:10px 0 0">Lo que sobra pasa solo al mes siguiente. No cambia la proporción.</p></div>`}
+    <div class="card"><h2>Dónde está la plata hoy </h2>
+      ${esMio ? '<p class="small muted" style="margin:-4px 0 4px">¿No coincide con lo que tenés de verdad? Tocá Ajustar.</p>' : ''}
+      <div class="list">${cfg.medios.map((m, i) => { const s = sal[m.id] || { ARS: 0, USD: 0 }; return `<div class="item" style="cursor:default">
+        <div class="ico" style="background:${PALETTE[i % PALETTE.length]}">${esc(initials(m.nombre))}</div>
+        <div class="main"><div class="title">${esc(m.nombre)}</div></div>
+        <div class="amt num" style="color:${s.ARS < 0 ? 'var(--bad)' : 'inherit'}">${money(s.ARS)}${s.USD ? `<div class="meta" style="color:${s.USD < 0 ? 'var(--bad)' : 'inherit'}">${money(s.USD, 'USD')}</div>` : ''}</div>${esMio ? `<button class="btn-ajustar" data-act="ajustar-saldo" data-id="${esc(m.id)}">Ajustar</button>` : ''}</div>`; }).join('')}</div>
     </div>
     <div class="card">
       <h2>Por categoría <span class="seg" style="flex:none;padding:3px"><button class="${tipo === 'gasto' ? 'on' : ''}" data-pchart="gasto" style="padding:5px 10px">Gastos</button><button class="${tipo === 'ingreso' ? 'on' : ''}" data-pchart="ingreso" style="padding:5px 10px">Ingresos</button></span></h2>
       ${tipo === 'gasto' ? `<div class="seg" style="margin-bottom:12px">${[['todos', 'Todos'], ['personales', 'Personales'], ['compartidos', 'Compartidos']].map(([k, l]) => `<button class="${S.pGasto === k ? 'on' : ''}" data-pgasto="${k}">${l}</button>`).join('')}</div>` : ''}
       ${rows.length ? donutRows(rows) : `<div class="empty">Sin ${tipo === 'gasto' ? 'gastos' : 'ingresos'} este mes.</div>`}
-    </div>
-    <div class="card"><h2>Dónde está la plata hoy ${esMio ? '<button class="link" data-act="config-personal">Saldos iniciales</button>' : ''}</h2>
-      <div class="list">${cfg.medios.map((m, i) => { const s = sal[m.id] || { ARS: 0, USD: 0 }; return `<div class="item" style="cursor:default">
-        <div class="ico" style="background:${PALETTE[i % PALETTE.length]}">${esc(initials(m.nombre))}</div>
-        <div class="main"><div class="title">${esc(m.nombre)}</div></div>
-        <div class="amt num" style="color:${s.ARS < 0 ? 'var(--bad)' : 'inherit'}">${money(s.ARS)}${s.USD ? `<div class="meta" style="color:${s.USD < 0 ? 'var(--bad)' : 'inherit'}">${money(s.USD, 'USD')}</div>` : ''}</div></div>`; }).join('')}</div>
     </div>
     <div class="card"><h2>Patrimonio</h2>
       <div class="value num" style="font-size:26px;font-weight:800">${patri < 0 ? '−' : ''}${money(Math.abs(patri))}</div>
@@ -1065,15 +1082,59 @@ function sheetInversion(i) {
   }, nuevo ? {} : { onDelete: () => run(sb.from('inversiones_personales').delete().eq('id', i.id), 'Inversión eliminada') });
 }
 
+// Poner una cuenta en el saldo real. La diferencia se anota sola, según lo que la persona elija.
+function sheetAjustarSaldo(id) {
+  const cfg = cfgDe(S.me.id), cta = cfg.medios.find((m) => m.id === id);
+  if (!cta) return;
+  const sal = saldosDe(S.me.id)[id] || { ARS: 0, USD: 0 };
+  const usada = (cur) => num(cur === 'USD' ? cta.ini_usd : cta.ini_ars) !== 0;
+  let que = null;
+  const body = `${field('Moneda', sel('moneda', MONEDAS, 'ARS'))}
+    <div class="row caja" style="padding:12px 14px"><span class="muted">La app dice que tenés</span><strong class="num" data-dice></strong></div>
+    ${field('¿Cuánto tenés de verdad?', inp('real', '', 'type="number" inputmode="decimal" step="0.01" placeholder="0"'))}
+    <div data-dif hidden><p data-texto style="margin:0 0 10px;font-weight:600"></p>
+      <div class="big2"><button type="button" data-que="mov"></button><button type="button" data-que="base"></button></div>
+      <div data-mes>${field('Anotarlo en el mes', selMes('mes', ym(new Date())))}</div></div>`;
+  const dif = (form) => { const v = form.querySelector('[name=real]').value; return v === '' ? null : Math.round((num(v) - sal[form.querySelector('[name=moneda]').value]) * 100) / 100; };
+  openSheet(`Ajustar ${cta.nombre}`, body, async (fd, form) => {
+    const d = dif(form);
+    if (d === null) return 'Escribí cuánto tenés. Si no tenés nada, poné 0.';
+    if (!d) return 'Ya coincide: no hay nada que ajustar.';
+    if (que === 'base') {
+      const k = fd.moneda === 'USD' ? 'ini_usd' : 'ini_ars';
+      const medios = cfg.medios.map((m) => (m.id === id ? { ...m, [k]: Math.round((num(m[k]) + d) * 100) / 100 } : m));
+      return await run(sb.from('config_personal').upsert({ usuario_id: S.me.id, medios, actualizado_el: new Date().toISOString() }), 'Saldo corregido') ? undefined : NO_GUARDO;
+    }
+    const gasto = d < 0;
+    return await run(sb.from('movimientos_personales').insert({ tipo: gasto ? 'gasto' : 'ingreso', monto: Math.abs(d), moneda: fd.moneda, medio: id, fecha: isoDate(new Date()), mes: `${fd.mes}-01`,
+      categoria: gasto ? 'Gastos sin anotar' : 'Otros ingresos', descripcion: gasto ? 'Gastos sin anotar' : 'Ingreso sin anotar', ...(gasto ? {} : { cuenta_proporcion: false }) }), 'Saldo ajustado') ? undefined : NO_GUARDO;
+  }, { submitLabel: 'Ajustar saldo', onMount: (form) => {
+    const $ = (x) => form.querySelector(x); let signo = '';
+    const ver = () => {
+      const cur = $('[name=moneda]').value, d = dif(form);
+      $('[data-dice]').textContent = `${sal[cur] < 0 ? '−' : ''}${money(Math.abs(sal[cur]), cur)}`;
+      $('[data-dif]').hidden = !d; if (!d) return;
+      const menos = d < 0;
+      if (cur + menos !== signo) { signo = cur + menos; que = menos || usada(cur) ? 'mov' : 'base'; }
+      $('[data-texto]').textContent = `Tenés ${money(Math.abs(d), cur)} ${menos ? 'menos' : 'más'} que lo que dice la app. ¿Por qué?`;
+      $('[data-que=mov]').innerHTML = menos ? 'Gasté y no lo anoté<span>Suma a tus gastos del mes</span>' : 'Cobré y no lo anoté<span>Suma a tus ingresos, no a la proporción</span>';
+      $('[data-que=base]').innerHTML = menos ? 'El saldo estaba mal<span>Solo lo corrige, no es gasto</span>' : 'Ya la tenía de antes<span>No es un ingreso</span>';
+      form.querySelectorAll('[data-que]').forEach((b) => { b.classList.toggle('on', b.dataset.que === que); b.setAttribute('aria-pressed', b.dataset.que === que); });
+      $('[data-mes]').hidden = que !== 'mov';
+    };
+    form.querySelectorAll('[data-que]').forEach((b) => b.addEventListener('click', () => { que = b.dataset.que; ver(); }));
+    $('[name=real]').addEventListener('input', ver); $('[name=moneda]').addEventListener('change', ver); ver();
+  } });
+}
+
 function sheetConfigPersonal() {
   const cfg = cfgDe(S.me.id);
   const filas = [...cfg.medios, { id: '', nombre: '', ini_ars: '', ini_usd: '' }];
   const sal = saldosDe(S.me.id);
-  const body = `<p class="small muted" style="margin-top:-6px">Lo que tenías en cada cuenta el día que empezaste a usar la app. Para borrar una cuenta, dejá su nombre vacío.</p>
+  const body = `<p class="small muted" style="margin-top:-6px">Para borrar una cuenta, dejá su nombre vacío. Para poner cuánta plata hay en cada una, usá “Ajustar” en Personal.</p>
     <div class="list" style="margin-bottom:12px">${filas.map((m, i) => `<div style="border-top:1px solid var(--line);padding:10px 0">
       <input type="hidden" name="m_id_${i}" value="${esc(m.id)}">
       ${field(m.id ? 'Cuenta' : 'Agregar cuenta (otro banco, billetera…)', inp(`m_nombre_${i}`, m.nombre, m.id ? '' : 'placeholder="Ej: Ualá"'))}
-      <div class="grid2">${field('Saldo inicial $', inp(`m_ars_${i}`, m.ini_ars || '', 'type="number" inputmode="decimal" step="0.01" placeholder="0"'))}${field('Saldo inicial US$', inp(`m_usd_${i}`, m.ini_usd || '', 'type="number" inputmode="decimal" step="0.01" placeholder="0"'))}</div>
       ${m.id ? `<div class="small muted num">Saldo hoy: ${money(sal[m.id]?.ARS || 0)}${sal[m.id]?.USD ? ' + ' + money(sal[m.id].USD, 'USD') : ''}</div>` : ''}
     </div>`).join('')}</div>`
     + field('Categorías de gastos (una por línea)', `<textarea class="input" name="cat_gasto" rows="6">${esc(cfg.cat_gasto.join('\n'))}</textarea>`)
@@ -1088,7 +1149,7 @@ function sheetConfigPersonal() {
       const nombreM = (fd[`m_nombre_${i}`] || '').trim(), id = fd[`m_id_${i}`];
       if (!nombreM) { if (id && usados.has(id)) return `"${filas[i].nombre}" tiene movimientos cargados: no se puede borrar.`; continue; }
       medios.push({ id: id || nombreM.toLowerCase().normalize('NFD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') + '-' + Math.random().toString(36).slice(2, 6),
-        nombre: nombreM, ini_ars: num(fd[`m_ars_${i}`]), ini_usd: num(fd[`m_usd_${i}`]) });
+        nombre: nombreM, ini_ars: num(filas[i].ini_ars), ini_usd: num(filas[i].ini_usd) });
     }
     if (!medios.length) return 'Tiene que quedar al menos una cuenta.';
     const lines = (t) => [...new Set(String(t || '').split('\n').map((x) => x.trim()).filter(Boolean))];
@@ -1103,7 +1164,7 @@ function sheetAjustes() {
   const body = field('Mi nombre', inp('nombre', S.me.nombre))
     + `<div class="field"><label>Categorías</label><div class="list">${S.cats.map((c) => `<div class="item" data-cat="${c.id}" style="cursor:pointer"><span class="dot" style="background:${esc(c.color)};width:14px;height:14px"></span><div class="main"><div class="title" style="${c.activa ? '' : 'opacity:.5;text-decoration:line-through'}">${esc(c.nombre)}</div></div><span class="small muted">Editar</span></div>`).join('')}</div>
       <button class="btn ghost block" type="button" data-newcat style="margin-top:6px">+ Nueva categoría</button></div>
-    <div class="field"><label>Mis finanzas personales</label><button class="btn ghost block" type="button" data-cfgpersonal>Cuentas, saldos iniciales y categorías</button></div>
+    <div class="field"><label>Mis finanzas personales</label><button class="btn ghost block" type="button" data-cfgpersonal>Cuentas y categorías</button></div>
     <p class="small muted">Para instalarla en el iPhone: abrila en Safari → botón Compartir → “Agregar a pantalla de inicio”.</p>`;
   openSheet('Ajustes', body, async (fd) => {
     if (!fd.nombre.trim()) return 'Poné tu nombre.';
@@ -1161,6 +1222,7 @@ app.addEventListener('click', (e) => {
     'editar-rec': () => sheetRec(S.recs.find((r) => r.id === id)),
     'editar-personal': () => sheetCargar({ m: S.personales.find((m) => m.id === id) }),
     'config-personal': sheetConfigPersonal,
+    'ajustar-saldo': () => sheetAjustarSaldo(id),
     'nueva-deuda': () => sheetDeuda(),
     'editar-deuda': () => sheetDeuda(S.deudas.find((d) => d.id === id)),
     'pago-deuda': () => sheetPagoDeuda(S.deudas.find((d) => d.id === id)),

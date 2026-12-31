@@ -132,6 +132,10 @@ h1, h2, h3 { margin: 0; letter-spacing: -.01em; }
 .field { min-width: 0; }
 input[type="date"].input { min-width: 0; -webkit-appearance: none; appearance: none; min-height: 46px; }
 
+.btn-ajustar { border: 0; background: var(--brand-soft); color: var(--brand); border-radius: 10px; min-height: 40px; padding: 0 12px; font-size: 13px; font-weight: 650; cursor: pointer; flex: none; }
+.big2 button { font-size: 15.5px; line-height: 1.25; }
+.big2 button span { margin-top: 3px; }
+
 /* Bottom nav */
 .nav { position: fixed; left: 0; right: 0; bottom: 0; background: rgba(255,255,255,.94); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); border-top: 1px solid var(--line); padding: 6px 8px calc(6px + var(--safe-b)); display: flex; justify-content: center; z-index: 30; }
 .nav-inner { display: flex; width: 100%; max-width: 680px; }
